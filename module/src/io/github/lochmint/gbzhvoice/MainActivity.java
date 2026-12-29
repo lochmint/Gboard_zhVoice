@@ -2,6 +2,8 @@ package io.github.lochmint.gbzhvoice;
 
 import android.Manifest;
 import android.app.Activity;
+import android.content.BroadcastReceiver;
+import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
@@ -107,7 +109,7 @@ public final class MainActivity extends Activity {
             }
         }, 300);
 
-        permissionButton = button("前往授予 Gboard 麦克风权限", view -> openGboardSettings());
+        permissionButton = button("授予 Gboard 麦克风权限", view -> requestGboardMicPermission());
         root.addView(permissionButton);
 
         ScrollView scroll = new ScrollView(this);
@@ -167,7 +169,37 @@ public final class MainActivity extends Activity {
         return Math.round(value * getResources().getDisplayMetrics().density);
     }
 
-    private void openGboardSettings() {
+    private void requestGboardMicPermission() {
+        Intent intent = new Intent(GboardTweaks.ACTION_REQUEST_MIC);
+        intent.setPackage(GBOARD);
+        try {
+            sendOrderedBroadcast(intent, null, new BroadcastReceiver() {
+                @Override
+                public void onReceive(Context context, Intent resultIntent) {
+                    if (getResultCode() == Activity.RESULT_OK) {
+                        return;
+                    }
+                    openGboardPermissionFallback();
+                }
+            }, null, Activity.RESULT_CANCELED, null, null);
+        } catch (RuntimeException e) {
+            openGboardPermissionFallback();
+        }
+    }
+
+    private void openGboardPermissionFallback() {
+        if (isFinishing() || isDestroyed()) {
+            return;
+        }
+        Toast.makeText(this, "请先在 LSPosed 中启用本模块并重启 Gboard",
+                Toast.LENGTH_LONG).show();
+        try {
+            Intent miui = new Intent("miui.intent.action.APP_PERM_EDITOR");
+            miui.putExtra("extra_pkgname", GBOARD);
+            startActivity(miui);
+            return;
+        } catch (RuntimeException ignored) {
+        }
         try {
             Intent intent = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
                     Uri.parse("package:" + GBOARD));

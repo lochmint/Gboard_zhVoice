@@ -10,7 +10,7 @@
 
 ## 下载
 
-[下载 Gboard_zhVoice-v1.1.0.apk](https://github.com/lochmint/Gboard_zhVoice/releases/download/v1.1.0/Gboard_zhVoice-v1.1.0.apk)
+[下载 Gboard_zhVoice-v1.1.1.apk](https://github.com/lochmint/Gboard_zhVoice/releases/download/v1.1.1/Gboard_zhVoice-v1.1.1.apk)
 
 ## 维护说明
 

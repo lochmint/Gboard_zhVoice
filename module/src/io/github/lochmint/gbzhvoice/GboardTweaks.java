@@ -1,12 +1,17 @@
 package io.github.lochmint.gbzhvoice;
 
 import android.Manifest;
+import android.app.Activity;
+import android.app.Application;
 import android.content.BroadcastReceiver;
+import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.SharedPreferences;
+import android.content.pm.ActivityInfo;
 import android.content.pm.ApplicationInfo;
+import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
 import android.content.res.Resources;
 import android.graphics.Bitmap;
@@ -18,10 +23,12 @@ import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.Icon;
 import android.inputmethodservice.InputMethodService;
+import android.net.Uri;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
+import android.provider.Settings;
 import android.text.TextUtils;
 import android.view.View;
 import android.view.ViewGroup;
@@ -41,13 +48,23 @@ import java.io.File;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
+import java.util.Set;
+import java.util.WeakHashMap;
 
 public final class GboardTweaks implements IXposedHookLoadPackage {
+    static final String ACTION_REQUEST_MIC = "io.github.lochmint.gbzhvoice.REQUEST_MIC";
     private static final String ACTION_STATUS = "io.github.lochmint.gbzhvoice.STATUS";
     private static final String ACTION_TOGGLE = "io.github.lochmint.gbzhvoice.TOGGLE";
     private static final String ACTION_VOICE_OFF = "io.github.lochmint.gbzhvoice.VOICE_OFF";
     private static final String ACTION_VOICE_ON = "io.github.lochmint.gbzhvoice.VOICE_ON";
+    private static final String EXTRA_REQUEST_MIC = "io.github.lochmint.gbzhvoice.EXTRA_REQUEST_MIC";
+    private static final int REQ_CODE_MIC = 0x6762;
+    private static final String ACTION_ANDROID_REQUEST_PERMISSIONS =
+            "android.content.pm.action.REQUEST_PERMISSIONS";
+    private static final String LAUNCHER_ACTIVITY =
+            "com.google.android.libraries.inputmethod.launcher.LauncherActivity";
     private static final String GB = "com.google.android.inputmethod.latin";
     private static final String ACCESS_POINTS_BAR = GboardResolver.ACCESS_POINTS_BAR;
     private static final String ACCESS_POINTS_PANEL_V2 = GboardResolver.ACCESS_POINTS_PANEL_V2;
@@ -88,6 +105,16 @@ public final class GboardTweaks implements IXposedHookLoadPackage {
     private static volatile Object voiceController = null;
     private static volatile long voicePanelAt = 0;
     private static volatile boolean voiceSession = false;
+    private static final Set<Activity> activePermHosts =
+            Collections.synchronizedSet(Collections.newSetFromMap(new WeakHashMap<Activity, Boolean>()));
+    private static final Set<Activity> requestedPermHosts =
+            Collections.synchronizedSet(Collections.newSetFromMap(new WeakHashMap<Activity, Boolean>()));
+    private static final Set<Class<?>> hookedPermResultClasses =
+            Collections.synchronizedSet(Collections.newSetFromMap(new WeakHashMap<Class<?>, Boolean>()));
+    private static final ThreadLocal<Boolean> launchingPermDialog = new ThreadLocal<>();
+    private static volatile long lastPermRequestAt = 0;
+    private static volatile boolean permActivityHooked = false;
+    private static volatile XC_MethodHook permResultHook = null;
 
     public static final class Control extends BroadcastReceiver {
         @Override // android.content.BroadcastReceiver
@@ -97,6 +124,16 @@ public final class GboardTweaks implements IXposedHookLoadPackage {
                 return;
             }
             GboardTweaks.log("broadcast: " + action);
+            if (GboardTweaks.ACTION_REQUEST_MIC.equals(action)) {
+                if (GboardTweaks.appCtx == null && context != null) {
+                    GboardTweaks.appCtx = context.getApplicationContext();
+                }
+                if (isOrderedBroadcast()) {
+                    setResultCode(Activity.RESULT_OK);
+                }
+                GboardTweaks.requestMicPermission();
+                return;
+            }
             if (GboardTweaks.ACTION_TOGGLE.equals(action)) {
                 GboardTweaks.toggleTraditional();
                 return;
@@ -168,6 +205,321 @@ public final class GboardTweaks implements IXposedHookLoadPackage {
             return (Context) service;
         }
         return appCtx;
+    }
+
+    private static boolean hasMicPermission() {
+        Context ctx = voiceContext();
+        return ctx != null
+                && ctx.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED;
+    }
+
+    private static boolean isActivityEnabled(PackageManager pm, ActivityInfo ai) {
+        if (ai == null || ai.name == null) {
+            return false;
+        }
+        try {
+            int state = pm.getComponentEnabledSetting(new ComponentName(GB, ai.name));
+            if (state == PackageManager.COMPONENT_ENABLED_STATE_ENABLED) {
+                return true;
+            }
+            if (state == PackageManager.COMPONENT_ENABLED_STATE_DISABLED
+                    || state == PackageManager.COMPONENT_ENABLED_STATE_DISABLED_USER
+                    || state == PackageManager.COMPONENT_ENABLED_STATE_DISABLED_UNTIL_USED) {
+                return false;
+            }
+        } catch (Throwable ignored) {
+        }
+        return ai.enabled;
+    }
+
+    private static String findPermissionHostActivity(Context ctx) {
+        try {
+            PackageManager pm = ctx.getPackageManager();
+            PackageInfo info = pm.getPackageInfo(GB, PackageManager.GET_ACTIVITIES);
+            if (info == null || info.activities == null) {
+                return null;
+            }
+            String permMatch = null;
+            String launcherMatch = null;
+            String firstEnabled = null;
+            for (ActivityInfo ai : info.activities) {
+                if (!isActivityEnabled(pm, ai)) {
+                    continue;
+                }
+                if (firstEnabled == null) {
+                    firstEnabled = ai.name;
+                }
+                if (permMatch == null && ai.name.contains("Permission")) {
+                    permMatch = ai.name;
+                }
+                if (launcherMatch == null && LAUNCHER_ACTIVITY.equals(ai.name)) {
+                    launcherMatch = ai.name;
+                }
+            }
+            if (permMatch != null) {
+                return permMatch;
+            }
+            if (launcherMatch != null) {
+                return launcherMatch;
+            }
+            return firstEnabled;
+        } catch (Throwable t) {
+            log("findPermissionHostActivity 失败: " + t);
+            return null;
+        }
+    }
+
+    private static void openPermissionSettingsFallback(Context ctx) {
+        if (ctx == null) {
+            return;
+        }
+        try {
+            Intent miui = new Intent("miui.intent.action.APP_PERM_EDITOR");
+            miui.putExtra("extra_pkgname", GB);
+            miui.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            ctx.startActivity(miui);
+            log("已打开小米应用权限页");
+            return;
+        } catch (Throwable ignored) {
+        }
+        try {
+            Intent details = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                    Uri.parse("package:" + GB));
+            details.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            ctx.startActivity(details);
+            log("已打开系统应用详情页");
+        } catch (Throwable t) {
+            log("打开权限设置页失败: " + t);
+            toast("请手动在系统设置中授予 Gboard 麦克风权限");
+        }
+    }
+
+    public static void requestMicPermission() {
+        Handler main = new Handler(Looper.getMainLooper());
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            main.post(GboardTweaks::requestMicPermission);
+            return;
+        }
+        Context ctx = voiceContext();
+        if (ctx == null) {
+            log("requestMicPermission: 还没有 Context");
+            return;
+        }
+        if (hasMicPermission()) {
+            log("requestMicPermission: 已有 RECORD_AUDIO 权限");
+            toast("Gboard 已拥有麦克风权限");
+            return;
+        }
+        long now = SystemClock.uptimeMillis();
+        if (now - lastPermRequestAt < 1500) {
+            log("requestMicPermission: 1.5s 防抖忽略");
+            return;
+        }
+        lastPermRequestAt = now;
+
+        String targetActivity = findPermissionHostActivity(ctx);
+        if (targetActivity == null) {
+            log("requestMicPermission: 未找到可用宿主 Activity，回退系统权限页");
+            openPermissionSettingsFallback(ctx);
+            return;
+        }
+        try {
+            Intent intent = new Intent();
+            intent.setClassName(GB, targetActivity);
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_NO_ANIMATION);
+            intent.putExtra(EXTRA_REQUEST_MIC, true);
+            ctx.startActivity(intent);
+            log("requestMicPermission: 已拉起宿主 Activity=" + targetActivity);
+        } catch (Throwable t) {
+            log("requestMicPermission: 启动宿主 Activity 失败 (" + targetActivity + "): " + t);
+            openPermissionSettingsFallback(ctx);
+        }
+    }
+
+    private static boolean isRequestPermissionsIntent(Object[] args) {
+        if (args == null) {
+            return false;
+        }
+        for (Object arg : args) {
+            if (arg instanceof Intent) {
+                return ACTION_ANDROID_REQUEST_PERMISSIONS.equals(((Intent) arg).getAction());
+            }
+        }
+        return false;
+    }
+
+    private static void ensurePermResultHooked(Class<?> activityClass) {
+        if (activityClass == null || permResultHook == null) {
+            return;
+        }
+        try {
+            Method m = activityClass.getMethod("onRequestPermissionsResult",
+                    int.class, String[].class, int[].class);
+            Class<?> declaring = m.getDeclaringClass();
+            if (declaring != Activity.class && hookedPermResultClasses.add(declaring)) {
+                XposedBridge.hookAllMethods(declaring, "onRequestPermissionsResult", permResultHook);
+                log("hook " + declaring.getName() + ".onRequestPermissionsResult ok");
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void hookPermissionActivity() {
+        if (permActivityHooked) {
+            return;
+        }
+        permActivityHooked = true;
+        try {
+            permResultHook = new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) {
+                    if (param.args == null || param.args.length < 3) {
+                        return;
+                    }
+                    if (!(param.args[0] instanceof Integer)
+                            || ((Integer) param.args[0]).intValue() != REQ_CODE_MIC) {
+                        return;
+                    }
+                    Activity act = (Activity) param.thisObject;
+                    if (!activePermHosts.remove(act)) {
+                        return;
+                    }
+                    requestedPermHosts.remove(act);
+                    param.setResult(null);
+
+                    int[] grantResults = (param.args[2] instanceof int[]) ? (int[]) param.args[2] : null;
+                    boolean granted = grantResults != null && grantResults.length > 0
+                            && grantResults[0] == PackageManager.PERMISSION_GRANTED;
+                    if (granted) {
+                        log("hookPermissionActivity: RECORD_AUDIO 已授予");
+                        toast("Gboard 麦克风权限已授予，请再次点击语音输入");
+                    } else {
+                        log("hookPermissionActivity: RECORD_AUDIO 被拒绝");
+                        boolean permanentlyDenied = false;
+                        try {
+                            permanentlyDenied = !act.shouldShowRequestPermissionRationale(
+                                    Manifest.permission.RECORD_AUDIO);
+                        } catch (Throwable ignored) {
+                        }
+                        if (permanentlyDenied) {
+                            log("hookPermissionActivity: 权限不再询问，尝试跳转权限设置页");
+                            openPermissionSettingsFallback(act);
+                        }
+                    }
+                    try {
+                        act.finish();
+                        act.overridePendingTransition(0, 0);
+                    } catch (Throwable ignored) {
+                    }
+                }
+            };
+
+            XposedBridge.hookAllMethods(Activity.class, "onCreate", new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) {
+                    Activity act = (Activity) param.thisObject;
+                    Intent intent = act.getIntent();
+                    if (intent != null && intent.getBooleanExtra(EXTRA_REQUEST_MIC, false)) {
+                        activePermHosts.add(act);
+                        try {
+                            intent.removeExtra(EXTRA_REQUEST_MIC);
+                        } catch (Throwable ignored) {
+                        }
+                        ensurePermResultHooked(act.getClass());
+                        log("hookPermissionActivity: 接管宿主 Activity=" + act.getClass().getName());
+                    }
+                }
+
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) {
+                    Activity act = (Activity) param.thisObject;
+                    if (!activePermHosts.contains(act) || !requestedPermHosts.add(act)) {
+                        return;
+                    }
+                    launchingPermDialog.set(Boolean.TRUE);
+                    try {
+                        act.requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, REQ_CODE_MIC);
+                        log("hookPermissionActivity: 已发起系统 RECORD_AUDIO 权限弹窗");
+                    } catch (Throwable t) {
+                        log("hookPermissionActivity: requestPermissions 失败: " + t);
+                        activePermHosts.remove(act);
+                        requestedPermHosts.remove(act);
+                        openPermissionSettingsFallback(act);
+                        try {
+                            act.finish();
+                            act.overridePendingTransition(0, 0);
+                        } catch (Throwable ignored) {
+                        }
+                    } finally {
+                        launchingPermDialog.set(Boolean.FALSE);
+                    }
+                }
+            });
+
+            XC_MethodHook blockFinish = new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) {
+                    if (activePermHosts.contains(param.thisObject)) {
+                        param.setResult(null);
+                    }
+                }
+            };
+            XposedBridge.hookAllMethods(Activity.class, "finish", blockFinish);
+            XposedBridge.hookAllMethods(Activity.class, "finishAffinity", blockFinish);
+
+            XC_MethodHook blockStartActivity = new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) {
+                    if (!activePermHosts.contains(param.thisObject)) {
+                        return;
+                    }
+                    if (Boolean.TRUE.equals(launchingPermDialog.get())
+                            || isRequestPermissionsIntent(param.args)) {
+                        return;
+                    }
+                    param.setResult(null);
+                }
+            };
+            XposedBridge.hookAllMethods(Activity.class, "startActivity", blockStartActivity);
+            XposedBridge.hookAllMethods(Activity.class, "startActivityForResult", blockStartActivity);
+
+            XposedBridge.hookAllMethods(Activity.class, "onRequestPermissionsResult", permResultHook);
+            XposedBridge.hookAllMethods(Activity.class, "onDestroy", new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) {
+                    Activity act = (Activity) param.thisObject;
+                    activePermHosts.remove(act);
+                    requestedPermHosts.remove(act);
+                }
+            });
+            log("hook Activity 权限代理 ok");
+        } catch (Throwable t) {
+            log("hookPermissionActivity 失败: " + t);
+        }
+    }
+
+    private void hookApplicationContext(final String processName) {
+        if (!GB.equals(processName)) {
+            return;
+        }
+        try {
+            XposedBridge.hookAllMethods(Application.class, "onCreate", new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) {
+                    try {
+                        if (appCtx == null && param.thisObject instanceof Context) {
+                            Context ctx = ((Context) param.thisObject).getApplicationContext();
+                            appCtx = ctx != null ? ctx : (Context) param.thisObject;
+                            loadState();
+                        }
+                        registerReceiver();
+                    } catch (Throwable ignored) {
+                    }
+                }
+            });
+        } catch (Throwable t) {
+            log("hook Application.onCreate 失败: " + t);
+        }
     }
 
     private static void finishVoiceSession() {
@@ -919,6 +1271,7 @@ public final class GboardTweaks implements IXposedHookLoadPackage {
         }
         try {
             IntentFilter intentFilter = new IntentFilter();
+            intentFilter.addAction(ACTION_REQUEST_MIC);
             intentFilter.addAction(ACTION_TOGGLE);
             intentFilter.addAction(ACTION_VOICE_ON);
             intentFilter.addAction(ACTION_VOICE_OFF);
@@ -1169,6 +1522,15 @@ public final class GboardTweaks implements IXposedHookLoadPackage {
         if (appCtx == null || voiceSession || pendingToolbarStart != null || activeSession != null) {
             return;
         }
+        if (!hasMicPermission()) {
+            log("startBridge: 缺少 RECORD_AUDIO 权限，直接调起原生授权弹窗");
+            View panel = accessPointsPanel;
+            if (isVisible(panel)) {
+                closeAccessPanel(panel);
+            }
+            requestMicPermission();
+            return;
+        }
 
         View panel = accessPointsPanel;
         if (isVisible(panel)) {
@@ -1388,6 +1750,9 @@ public final class GboardTweaks implements IXposedHookLoadPackage {
         try {
             log("loaded into " + loadPackageParam.packageName + " (" + loadPackageParam.processName + ")");
             targetCl = loadPackageParam.classLoader;
+
+            hookPermissionActivity();
+            hookApplicationContext(loadPackageParam.processName);
 
             GboardProfile p = resolveProfile(loadPackageParam);
             activeProfile = p;
