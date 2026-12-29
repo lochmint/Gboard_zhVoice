@@ -47,5 +47,3 @@ APK 输出到 `build/GboardTweaks.apk`。首次构建会生成本地调试签名
 ### 正式版发布
 
 正式版通过推送 `v*` 标签（如 `git tag v1.0.1 && git push origin v1.0.1`）触发 [`.github/workflows/release.yml`](.github/workflows/release.yml)。GitHub Actions 使用仓库 Secrets 中的固定正式签名密钥（`SIGNING_KEY_BASE64`、`KEYSTORE_PASSWORD`、`KEY_ALIAS`、`KEY_PASSWORD`）自动构建、签名、校验并发布 Release。Secrets 缺失时工作流会直接失败，不会改用调试密钥。也可以手动运行该工作流（`workflow_dispatch`），它只构建、签名并上传 Artifact，不发布 Release，适合用来验证密钥和构建流程。
-
-> **切勿用本地默认调试密钥（`build/debug.keystore`）构建的 APK 直接发布正式版。** 签名不一致会导致用户无法覆盖安装更新。
