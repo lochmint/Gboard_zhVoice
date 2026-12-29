@@ -2,23 +2,26 @@
 
 一个第三方 LSPosed 模块，为 Gboard 添加搜狗语音输入，并在工具栏菜单中提供繁简中文快捷切换按钮。
 
+> **版本适配：** 模块内置已完整验证的 Gboard 18.8.4（`18.8.4.1022711984`）配置，并支持对其他 Gboard 版本（如 17.x、18.x 及后续版本）进行**运行时动态特征自动适配与本地缓存**（仅在 Gboard 升级后首次扫描一次）。打开「Gboard 增强」即可实时查看当前已安装 Gboard 版本的适配状态。
+
 - **搜狗语音输入** · 点击「语音输入」后直接在 Gboard 进程内开始录音与识别，识别结果输入当前编辑框。重启后即可直接使用，无需模块后台常驻。
 - **繁简中文切换** · 点击「繁体中文」可切换简体与繁体输入。两个按钮都可在 Gboard 的工具栏编辑界面拖放，位置由 Gboard 保存。
+- **跨版本自动适配** · 内置快速通道与自动特征解析结合，零第三方依赖、纯 Java 实现，无额外 `.so` 体积开销。若某版本结构变动导致部分特征未命中，模块会自动跳过对应子功能并在状态页提示缺失项，避免影响 Gboard 正常打字。
 
 ## 下载
 
-[下载 Gboard_zhVoice-v1.0.0.apk](https://github.com/lochmint/Gboard_zhVoice/releases/download/v1.0.0/Gboard_zhVoice-v1.0.0.apk)
+[下载 Gboard_zhVoice-v1.1.0.apk](https://github.com/lochmint/Gboard_zhVoice/releases/download/v1.1.0/Gboard_zhVoice-v1.1.0.apk)
 
 ## 维护说明
 
-本仓库按现状分享，作者没有后续维护或更新计划。遇到 Bug、功能失效，或想适配新版 Gboard，欢迎直接 Fork，自行修改和维护。
+本仓库按现状分享，作者没有后续维护或更新计划。遇到 Bug、功能失效，或想针对特殊版本扩展适配，欢迎直接 Fork，自行修改和维护。
 
 ## 安装与使用
 
-已在 Android 16 上验证 Gboard 18.8.4（18.8.4.1022711984-release-arm64-v8a）。模块使用该版本的 Gboard 内部接口，其他版本需要适配。
+已在 Android 16 上验证 Gboard 18.8.4（内置适配）与 Gboard 17.0.9（动态特征自动适配）。
 
 1. 安装模块 APK，在 LSPosed 启用模块，确认推荐作用域 Gboard（`com.google.android.inputmethod.latin`）已勾选，然后重启 Gboard 进程。
-2. 确保已在系统设置中为 Gboard 授予麦克风权限且允许联网（可打开「Gboard 增强」检查状态并测试）。
+2. 打开「Gboard 增强」，确认当前 Gboard 版本显示「已内置适配」或「已自动动态适配」，并确保已在系统设置中为 Gboard 授予麦克风权限且允许联网。
 3. 在 Gboard 的九宫格菜单中选择「语音输入」或「繁体中文」。搜狗语音默认开启。此前已保存的关闭选择会保留。
 
 语音输入会把会话中的录音发送到搜狗语音识别服务。

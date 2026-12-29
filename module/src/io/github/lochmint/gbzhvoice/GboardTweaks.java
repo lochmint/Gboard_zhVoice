@@ -6,6 +6,7 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.SharedPreferences;
+import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageManager;
 import android.content.res.Resources;
 import android.graphics.Bitmap;
@@ -36,32 +37,30 @@ import de.robv.android.xposed.XC_MethodHook;
 import de.robv.android.xposed.XposedBridge;
 import de.robv.android.xposed.XposedHelpers;
 import de.robv.android.xposed.callbacks.XC_LoadPackage;
+import java.io.File;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 
-/* JADX INFO: loaded from: classes.dex */
 public final class GboardTweaks implements IXposedHookLoadPackage {
     private static final String ACTION_STATUS = "io.github.lochmint.gbzhvoice.STATUS";
     private static final String ACTION_TOGGLE = "io.github.lochmint.gbzhvoice.TOGGLE";
     private static final String ACTION_VOICE_OFF = "io.github.lochmint.gbzhvoice.VOICE_OFF";
     private static final String ACTION_VOICE_ON = "io.github.lochmint.gbzhvoice.VOICE_ON";
     private static final String GB = "com.google.android.inputmethod.latin";
-    private static final String ACCESS_POINTS_BAR = "com.google.android.libraries.inputmethod.accesspoint.widget.AccessPointsBar";
+    private static final String ACCESS_POINTS_BAR = GboardResolver.ACCESS_POINTS_BAR;
+    private static final String ACCESS_POINTS_PANEL_V2 = GboardResolver.ACCESS_POINTS_PANEL_V2;
+    private static final String DECODER_CLASS = GboardResolver.DECODER_CLASS;
     private static final String ITEM_TRAD = "traditional_input";
     private static final String ITEM_VOICE = "sogou_voice";
     private static final String KEY_TRAD = "trad";
     private static final String KEY_VOICE = "voice";
     private static final String PREF = "gbtweak";
-    // Gboard 18.8.4 access-point IDs, labels, and preference keys.
-    private static final int RES_ACCESS_POINT_IDS = 0x7f0300d9;
-    private static final int RES_ACCESS_POINTS_ORDER = 0x7f1408eb;
-    private static final int RES_FOLDABLE_ACCESS_POINTS_ORDER = 0x7f140988;
-    private static final int RES_LABEL_TRAD = 0x7f140cb7;
-    private static final int RES_LABEL_VOICE = 0x7f140cc6;
-    private static final int RES_SC_TC = 0x7f140963;
+    private static final String PROFILE_CACHE_NAME = "gbtweak_profile.properties";
     private static final String TAG = "GBTweak";
+
+    private static volatile GboardProfile activeProfile = null;
     private static volatile Context appCtx = null;
     private static volatile SogouVoiceSession activeSession = null;
     private static volatile InputConnection connection = null;
@@ -103,14 +102,14 @@ public final class GboardTweaks implements IXposedHookLoadPackage {
                 return;
             }
             if (GboardTweaks.ACTION_VOICE_ON.equals(action)) {
-                boolean unused = GboardTweaks.voice = true;
+                GboardTweaks.voice = true;
                 GboardTweaks.saveState();
                 GboardTweaks.syncAccessPoints();
                 GboardTweaks.toast("语音劫持：开");
                 return;
             }
             if (GboardTweaks.ACTION_VOICE_OFF.equals(action)) {
-                boolean unused2 = GboardTweaks.voice = false;
+                GboardTweaks.voice = false;
                 GboardTweaks.saveState();
                 GboardTweaks.syncAccessPoints();
                 GboardTweaks.toast("语音劫持：关");
@@ -126,27 +125,41 @@ public final class GboardTweaks implements IXposedHookLoadPackage {
             sb.append(" 菜單=");
             sb.append(GboardTweaks.itemInjected);
             GboardTweaks.toast(sb.toString());
-            GboardTweaks.log("status: trad=" + GboardTweaks.trad + " voice=" + GboardTweaks.voice + " injected=" + GboardTweaks.itemInjected);
+            GboardProfile p = activeProfile;
+            GboardTweaks.log("status: trad=" + GboardTweaks.trad + " voice=" + GboardTweaks.voice
+                    + " injected=" + GboardTweaks.itemInjected
+                    + (p != null ? " profile=[" + p.summary() + "]" : ""));
         }
     }
 
     private static void applyNativePref(final boolean z) {
         final Context context = appCtx;
+        final GboardProfile p = activeProfile;
         if (context == null) {
             log("applyNativePref: 还没有 Context");
-        } else {
-            new Handler(Looper.getMainLooper()).post(new Runnable() { // from class: io.github.lochmint.gbzhvoice.GboardTweaks.1
-                @Override // java.lang.Runnable
-                public void run() {
-                    try {
-                        XposedHelpers.callMethod(XposedHelpers.callStaticMethod(XposedHelpers.findClass("qzo", GboardTweaks.targetCl), "I", new Object[]{context}), "f", new Object[]{"enable_sc_tc_conversion", Boolean.valueOf(z)});
-                        GboardTweaks.log("applyNativePref: enable_sc_tc_conversion=" + z);
-                    } catch (Throwable th) {
-                        GboardTweaks.log("applyNativePref 失败: " + th);
-                    }
-                }
-            });
+            return;
         }
+        if (p == null || !GboardProfile.has(p.prefManagerClass)
+                || !GboardProfile.has(p.prefManagerGetMethod)
+                || !GboardProfile.has(p.prefManagerSetBoolMethod)) {
+            log("applyNativePref: 缺少偏好写入符号，跳过");
+            return;
+        }
+        new Handler(Looper.getMainLooper()).post(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    Object mgr = XposedHelpers.callStaticMethod(
+                            XposedHelpers.findClass(p.prefManagerClass, GboardTweaks.targetCl),
+                            p.prefManagerGetMethod, new Object[]{context});
+                    XposedHelpers.callMethod(mgr, p.prefManagerSetBoolMethod,
+                            new Object[]{"enable_sc_tc_conversion", Boolean.valueOf(z)});
+                    GboardTweaks.log("applyNativePref: enable_sc_tc_conversion=" + z);
+                } catch (Throwable th) {
+                    GboardTweaks.log("applyNativePref 失败: " + th);
+                }
+            }
+        });
     }
 
     private static Context voiceContext() {
@@ -329,16 +342,18 @@ public final class GboardTweaks implements IXposedHookLoadPackage {
     }
 
     private static Object buildItem(String id, int label, Runnable action) {
-        Object builder = XposedHelpers.callStaticMethod(XposedHelpers.findClass("mvf", targetCl), "c");
-        XposedHelpers.callMethod(builder, "l", id);
-        XposedHelpers.setObjectField(builder, "c", shortcutIcon(id));
-        XposedHelpers.callMethod(builder, "j", label);
-        XposedHelpers.callMethod(builder, "q", action);
-        if (ITEM_VOICE.equals(id)) {
+        GboardProfile p = activeProfile;
+        Object builder = XposedHelpers.callStaticMethod(
+                XposedHelpers.findClass(p.apItemClass, targetCl), p.apItemNewBuilderMethod);
+        XposedHelpers.callMethod(builder, p.apBuilderSetIdMethod, id);
+        XposedHelpers.setObjectField(builder, p.apBuilderIconField, shortcutIcon(id));
+        XposedHelpers.callMethod(builder, p.apBuilderSetLabelMethod, label);
+        XposedHelpers.callMethod(builder, p.apBuilderSetActionMethod, action);
+        if (ITEM_VOICE.equals(id) && GboardProfile.has(p.apBuilderPutExtraMethod)) {
             // The voice action closes the active grid itself before waiting for the toolbar.
-            XposedHelpers.callMethod(builder, "c", "not_close_more_access_points", true);
+            XposedHelpers.callMethod(builder, p.apBuilderPutExtraMethod, "not_close_more_access_points", true);
         }
-        return XposedHelpers.callMethod(builder, "a");
+        return XposedHelpers.callMethod(builder, p.apBuilderBuildMethod);
     }
 
     private static Icon shortcutIcon(String id) {
@@ -422,14 +437,20 @@ public final class GboardTweaks implements IXposedHookLoadPackage {
 
     private static void feedPanel(String str) {
         Object obj = voiceController;
-        if (obj == null || str == null || str.isEmpty()) {
+        GboardProfile p = activeProfile;
+        if (obj == null || p == null || str == null || str.isEmpty()
+                || !GboardProfile.has(p.voiceFeedModeClass)
+                || !GboardProfile.has(p.voiceFeedModeField)
+                || !GboardProfile.has(p.voiceControllerFeedMethod)) {
             return;
         }
         try {
-            Object staticObjectField = XposedHelpers.getStaticObjectField(XposedHelpers.findClass("pwb", targetCl), "c");
+            Object staticObjectField = XposedHelpers.getStaticObjectField(
+                    XposedHelpers.findClass(p.voiceFeedModeClass, targetCl), p.voiceFeedModeField);
             ownFeed = true;
             try {
-                XposedHelpers.callMethod(obj, "h", new Object[]{str, staticObjectField, Boolean.TRUE});
+                XposedHelpers.callMethod(obj, p.voiceControllerFeedMethod,
+                        new Object[]{str, staticObjectField, Boolean.TRUE});
             } finally {
                 ownFeed = false;
             }
@@ -459,11 +480,11 @@ public final class GboardTweaks implements IXposedHookLoadPackage {
 
     private void hookBarContext(ClassLoader classLoader) {
         try {
-            XposedBridge.hookAllConstructors(XposedHelpers.findClass(ACCESS_POINTS_BAR, classLoader), new XC_MethodHook() { // from class: io.github.lochmint.gbzhvoice.GboardTweaks.5
+            XposedBridge.hookAllConstructors(XposedHelpers.findClass(ACCESS_POINTS_BAR, classLoader), new XC_MethodHook() {
                 protected void afterHookedMethod(XC_MethodHook.MethodHookParam methodHookParam) {
                     try {
                         if (GboardTweaks.appCtx == null && methodHookParam.args != null && methodHookParam.args.length != 0 && (methodHookParam.args[0] instanceof Context)) {
-                            Context unused2 = GboardTweaks.appCtx = (Context) methodHookParam.args[0];
+                            GboardTweaks.appCtx = (Context) methodHookParam.args[0];
                             GboardTweaks.loadState();
                             GboardTweaks.log("context captured, trad=" + GboardTweaks.trad + " voice=" + GboardTweaks.voice);
                         }
@@ -481,20 +502,24 @@ public final class GboardTweaks implements IXposedHookLoadPackage {
         }
     }
 
-    private void hookAccessPoints(ClassLoader classLoader) {
+    private void hookAccessPoints(ClassLoader classLoader, final GboardProfile p) {
+        if (!p.supportsAccessPoints()) {
+            log("跳过 AccessPoints hook（缺少必要特征）");
+            return;
+        }
         try {
-            Class<?> managerClass = XposedHelpers.findClass("myn", classLoader);
-            Class<?> controllerClass = XposedHelpers.findClass("myh", classLoader);
-            Class<?> panelClass = XposedHelpers.findClass(
-                    "com.google.android.libraries.inputmethod.accesspoint.widget.AccessPointsPanelV2", classLoader);
+            Class<?> managerClass = XposedHelpers.findClass(p.apManagerClass, classLoader);
+            Class<?> controllerClass = XposedHelpers.findClass(p.apControllerClass, classLoader);
+            Class<?> panelClass = XposedHelpers.findClass(ACCESS_POINTS_PANEL_V2, classLoader);
+            final int resAccessPointIds = p.resAccessPointIds;
 
             // The native loader drops any saved IDs absent from this array.
             XposedBridge.hookAllMethods(Resources.class, "getStringArray", new XC_MethodHook() {
                 @Override
                 protected void afterHookedMethod(MethodHookParam param) {
-                    if (!Integer.valueOf(RES_ACCESS_POINT_IDS).equals(param.args[0])
+                    if (!Integer.valueOf(resAccessPointIds).equals(param.args[0])
                             || !(param.getResult() instanceof String[])
-                            || !GB.equals(((Resources) param.thisObject).getResourcePackageName(RES_ACCESS_POINT_IDS))) {
+                            || !GB.equals(((Resources) param.thisObject).getResourcePackageName(resAccessPointIds))) {
                         return;
                     }
                     List<String> ids = new ArrayList<>(Arrays.asList((String[]) param.getResult()));
@@ -515,28 +540,38 @@ public final class GboardTweaks implements IXposedHookLoadPackage {
                         return;
                     }
                     accessPointsManager = param.thisObject;
-                    if (appCtx == null) {
-                        appCtx = (Context) XposedHelpers.callMethod(param.args[0], "getApplicationContext");
-                        loadState();
+                    if (appCtx == null && param.args != null && param.args.length > 0 && param.args[0] != null) {
+                        try {
+                            Object ctx = XposedHelpers.callMethod(param.args[0], "getApplicationContext");
+                            if (ctx instanceof Context) {
+                                appCtx = (Context) ctx;
+                                loadState();
+                            }
+                        } catch (Throwable ignored) {
+                        }
                     }
                     syncAccessPoints();
                 }
             });
 
-            XposedBridge.hookAllMethods(panelClass, "l", new XC_MethodHook() {
+            XposedBridge.hookAllMethods(panelClass, p.apPanelSetItemsMethod, new XC_MethodHook() {
                 @Override
                 protected void beforeHookedMethod(MethodHookParam param) {
                     accessPointsPanel = (View) param.thisObject;
                 }
             });
 
-            XposedBridge.hookAllMethods(controllerClass, "F", new XC_MethodHook() {
-                @Override
-                protected void beforeHookedMethod(MethodHookParam param) {
-                    applyMenuPosition(param.thisObject);
-                }
-            });
-            log("hook Gboard 原生快捷入口和排序");
+            if (p.supportsAccessPointsOrder()) {
+                XposedBridge.hookAllMethods(controllerClass, p.apControllerOpenPanelMethod, new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam param) {
+                        applyMenuPosition(param.thisObject);
+                    }
+                });
+            } else {
+                log("AccessPoints 排序特征不完整，跳过默认排序写入");
+            }
+            log("hook Gboard 原生快捷入口和排序 (" + p.apManagerClass + "/" + p.apControllerClass + ")");
         } catch (Throwable t) {
             log("hook AccessPoints 失败: " + t);
         }
@@ -544,25 +579,26 @@ public final class GboardTweaks implements IXposedHookLoadPackage {
 
     private static void syncAccessPoints() {
         Object manager = accessPointsManager;
-        if (manager == null) {
+        GboardProfile p = activeProfile;
+        if (manager == null || p == null || !p.supportsAccessPoints()) {
             return;
         }
         try {
-            Object controller = XposedHelpers.getObjectField(manager, "r");
-            Object registry = XposedHelpers.getObjectField(controller, "h");
+            Object controller = XposedHelpers.getObjectField(manager, p.apManagerControllerField);
+            Object registry = XposedHelpers.getObjectField(controller, p.apControllerRegistryField);
             if (!Boolean.TRUE.equals(XposedHelpers.callMethod(registry, "containsKey", ITEM_TRAD))) {
-                Object item = buildItem(ITEM_TRAD, RES_LABEL_TRAD, GboardTweaks::toggleTraditional);
-                XposedHelpers.callMethod(controller, "g", item, false);
+                Object item = buildItem(ITEM_TRAD, p.resLabelTrad, GboardTweaks::toggleTraditional);
+                XposedHelpers.callMethod(controller, p.apControllerRegisterMethod, item, false);
                 log("已注册快捷入口: " + ITEM_TRAD);
             }
             boolean voiceRegistered = Boolean.TRUE.equals(XposedHelpers.callMethod(registry, "containsKey", ITEM_VOICE));
             if (voice && !voiceRegistered) {
-                Object item = buildItem(ITEM_VOICE, RES_LABEL_VOICE, GboardTweaks::startVoiceFromShortcut);
-                XposedHelpers.callMethod(controller, "g", item, false);
+                Object item = buildItem(ITEM_VOICE, p.resLabelVoice, GboardTweaks::startVoiceFromShortcut);
+                XposedHelpers.callMethod(controller, p.apControllerRegisterMethod, item, false);
                 log("已注册快捷入口: " + ITEM_VOICE);
             } else if (!voice && voiceRegistered) {
                 // Remove the item model. The native order retains its ID for the next enable.
-                XposedHelpers.callMethod(controller, "c", ITEM_VOICE);
+                XposedHelpers.callMethod(controller, p.apControllerRemoveMethod, ITEM_VOICE);
             }
             itemInjected = true;
         } catch (Throwable t) {
@@ -571,68 +607,79 @@ public final class GboardTweaks implements IXposedHookLoadPackage {
     }
 
     private static void applyMenuPosition(Object controller) {
+        GboardProfile p = activeProfile;
+        if (p == null || !p.supportsAccessPointsOrder()) {
+            return;
+        }
         try {
-            Object bar = XposedHelpers.getObjectField(controller, "j");
+            Object bar = XposedHelpers.getObjectField(controller, p.apControllerBarField);
             if (bar == null) {
                 return;
             }
-            Object order = XposedHelpers.getObjectField(controller, "g");
-            Object prefs = XposedHelpers.getObjectField(order, "h");
-            Object deviceMode = XposedHelpers.getObjectField(order, "g");
+            Object order = XposedHelpers.getObjectField(controller, p.apControllerOrderField);
+            Object prefs = XposedHelpers.getObjectField(order, p.apOrderPrefsField);
+            Object deviceMode = XposedHelpers.getObjectField(order, p.apOrderDeviceModeField);
             boolean foldable = (deviceMode instanceof Enum)
                     ? "DEVICE_FOLDABLE".equals(((Enum<?>) deviceMode).name())
                     : "foldable".equals(String.valueOf(deviceMode));
-            String saved = (String) XposedHelpers.callMethod(prefs, "o",
-                    foldable ? RES_FOLDABLE_ACCESS_POINTS_ORDER : RES_ACCESS_POINTS_ORDER, "");
+            String saved = (String) XposedHelpers.callMethod(prefs, p.prefReadStringMethod,
+                    foldable ? p.resFoldableAccessPointsOrder : p.resAccessPointsOrder, "");
             List<String> savedIds = Arrays.asList(saved.split(";"));
-            Object registry = XposedHelpers.getObjectField(controller, "h");
+            Object registry = XposedHelpers.getObjectField(controller, p.apControllerRegistryField);
             boolean moveTrad = !savedIds.contains(ITEM_TRAD)
                     && Boolean.TRUE.equals(XposedHelpers.callMethod(registry, "containsKey", ITEM_TRAD));
             boolean moveVoice = !savedIds.contains(ITEM_VOICE)
                     && Boolean.TRUE.equals(XposedHelpers.callMethod(registry, "containsKey", ITEM_VOICE));
             if (moveTrad || moveVoice) {
-                List<?> visibleItems = (List<?>) XposedHelpers.callMethod(controller, "w");
-                int pinned = (Integer) XposedHelpers.callMethod(bar, "c");
+                List<?> visibleItems = (List<?>) XposedHelpers.callMethod(controller, p.apControllerVisibleItemsMethod);
+                int pinned = (Integer) XposedHelpers.callMethod(bar, p.apBarPinnedCountMethod);
                 int index = menuAtTop ? 0 : Math.max(0, visibleItems.size() - pinned);
                 if (menuAtTop && moveVoice) {
-                    XposedHelpers.callMethod(controller, "x", ITEM_VOICE, index, true);
+                    XposedHelpers.callMethod(controller, p.apControllerMoveMethod, ITEM_VOICE, index, true);
                 }
                 if (moveTrad) {
-                    XposedHelpers.callMethod(controller, "x", ITEM_TRAD, index, true);
+                    XposedHelpers.callMethod(controller, p.apControllerMoveMethod, ITEM_TRAD, index, true);
                 }
                 if (!menuAtTop && moveVoice) {
-                    XposedHelpers.callMethod(controller, "x", ITEM_VOICE, index, true);
+                    XposedHelpers.callMethod(controller, p.apControllerMoveMethod, ITEM_VOICE, index, true);
                 }
-                XposedHelpers.callMethod(controller, "G");
+                XposedHelpers.callMethod(controller, p.apControllerUpdateMethod);
             }
         } catch (Throwable t) {
             log("保存快捷入口默认位置失败: " + t);
         }
     }
 
-    private void hookConnectionCapture(ClassLoader classLoader) {
+    private void hookConnectionCapture(ClassLoader classLoader, GboardProfile p) {
+        if (!GboardProfile.has(p.inputConnUtilClass) || !GboardProfile.has(p.inputConnCommitMethod)) {
+            log("跳过 InputConnection capture hook（缺少特征）");
+            return;
+        }
         try {
-            XposedBridge.hookAllMethods(XposedHelpers.findClass("pfx", classLoader), "f", new XC_MethodHook() { // from class: io.github.lochmint.gbzhvoice.GboardTweaks.6
+            XposedBridge.hookAllMethods(XposedHelpers.findClass(p.inputConnUtilClass, classLoader), p.inputConnCommitMethod, new XC_MethodHook() {
                 protected void beforeHookedMethod(XC_MethodHook.MethodHookParam methodHookParam) {
                     if (methodHookParam.args == null || methodHookParam.args.length < 1 || !(methodHookParam.args[0] instanceof InputConnection)) {
                         return;
                     }
-                    InputConnection unused = GboardTweaks.connection = (InputConnection) methodHookParam.args[0];
+                    GboardTweaks.connection = (InputConnection) methodHookParam.args[0];
                     if (!GboardTweaks.voiceSession || GboardTweaks.ownFeed) {
                         return;
                     }
                     methodHookParam.setResult((Object) null);
                 }
             });
-            log("hook pfx.f (capture InputConnection) ok");
+            log("hook " + p.inputConnUtilClass + "." + p.inputConnCommitMethod + " (capture InputConnection) ok");
         } catch (Throwable th) {
-            log("hook pfx.f 失败: " + th);
+            log("hook " + p.inputConnUtilClass + "." + p.inputConnCommitMethod + " 失败: " + th);
         }
     }
 
-    private void hookDecoderFlag(ClassLoader classLoader) {
+    private void hookDecoderFlag(ClassLoader classLoader, GboardProfile p) {
+        if (!GboardProfile.has(p.decoderFlagMethod)) {
+            return;
+        }
         try {
-            XposedBridge.hookAllMethods(XposedHelpers.findClass("com.google.android.apps.inputmethod.libs.chinese.ime.hmm.AbstractHmmChineseDecodeProcessor", classLoader), "a", new XC_MethodHook() { // from class: io.github.lochmint.gbzhvoice.GboardTweaks.7
+            XposedBridge.hookAllMethods(XposedHelpers.findClass(DECODER_CLASS, classLoader), p.decoderFlagMethod, new XC_MethodHook() {
                 protected void afterHookedMethod(XC_MethodHook.MethodHookParam methodHookParam) {
                     if (GboardTweaks.trad && (methodHookParam.method instanceof Method)) {
                         Method method = (Method) methodHookParam.method;
@@ -642,39 +689,46 @@ public final class GboardTweaks implements IXposedHookLoadPackage {
                     }
                 }
             });
-            log("hook decoder.a ok");
+            log("hook decoder." + p.decoderFlagMethod + " ok");
         } catch (Throwable th) {
-            log("hook decoder.a 失败: " + th);
+            log("hook decoder." + p.decoderFlagMethod + " 失败: " + th);
         }
     }
 
-    private void hookDecoderInit(ClassLoader classLoader) {
+    private void hookDecoderInit(ClassLoader classLoader, GboardProfile p) {
+        if (!GboardProfile.has(p.decoderInitMethod)) {
+            return;
+        }
         try {
-            XposedBridge.hookAllMethods(XposedHelpers.findClass("com.google.android.apps.inputmethod.libs.chinese.ime.hmm.AbstractHmmChineseDecodeProcessor", classLoader), "af", new XC_MethodHook() { // from class: io.github.lochmint.gbzhvoice.GboardTweaks.8
+            XposedBridge.hookAllMethods(XposedHelpers.findClass(DECODER_CLASS, classLoader), p.decoderInitMethod, new XC_MethodHook() {
                 protected void afterHookedMethod(XC_MethodHook.MethodHookParam methodHookParam) {
                     if (methodHookParam.args == null || methodHookParam.args.length != 3) {
                         return;
                     }
-                    Object unused = GboardTweaks.decoderProc = methodHookParam.thisObject;
-                    Object[] unused2 = GboardTweaks.decoderArgs = (Object[]) methodHookParam.args.clone();
+                    GboardTweaks.decoderProc = methodHookParam.thisObject;
+                    GboardTweaks.decoderArgs = (Object[]) methodHookParam.args.clone();
                     GboardTweaks.log("记住解码器初始化参数 (" + methodHookParam.args[0].getClass().getSimpleName() + ")");
                 }
             });
-            log("hook decoder.af ok");
+            log("hook decoder." + p.decoderInitMethod + " ok");
         } catch (Throwable th) {
-            log("hook decoder.af 失败: " + th);
+            log("hook decoder." + p.decoderInitMethod + " 失败: " + th);
         }
     }
 
-    private void hookImeService(ClassLoader classLoader) {
+    private void hookImeService(ClassLoader classLoader, GboardProfile p) {
+        if (!GboardProfile.has(p.imeServiceClass)) {
+            log("跳过 IME Service hook（缺少特征）");
+            return;
+        }
         try {
-            Class<?> imeClass = XposedHelpers.findClass("pkl", classLoader);
-            XposedBridge.hookAllConstructors(imeClass, new XC_MethodHook() { // from class: io.github.lochmint.gbzhvoice.GboardTweaks.11
+            Class<?> imeClass = XposedHelpers.findClass(p.imeServiceClass, classLoader);
+            XposedBridge.hookAllConstructors(imeClass, new XC_MethodHook() {
                 protected void afterHookedMethod(XC_MethodHook.MethodHookParam methodHookParam) {
                     if (GboardTweaks.imeSvc != null || methodHookParam.thisObject == null) {
                         return;
                     }
-                    Object unused = GboardTweaks.imeSvc = methodHookParam.thisObject;
+                    GboardTweaks.imeSvc = methodHookParam.thisObject;
                     GboardTweaks.log("抓到 IME 服务实例: " + methodHookParam.thisObject.getClass().getName());
                 }
             });
@@ -686,120 +740,156 @@ public final class GboardTweaks implements IXposedHookLoadPackage {
                     }
                 }
             });
-            log("hook pkl.<init> ok");
+            log("hook " + p.imeServiceClass + ".<init>/onWindowHidden ok");
         } catch (Throwable th) {
-            log("hook pkl 失败: " + th);
+            log("hook " + p.imeServiceClass + " 失败: " + th);
         }
     }
 
-    private void hookMicKey(ClassLoader classLoader) {
-        hookVoiceEvent(classLoader);
+    private void hookMicKey(ClassLoader classLoader, GboardProfile p) {
+        hookVoiceEvent(classLoader, p);
+        if (!GboardProfile.has(p.micKeyClass) || !GboardProfile.has(p.micKeySendMethod)) {
+            log("跳过 MicKey hook（缺少特征）");
+            return;
+        }
         try {
-            XposedBridge.hookAllMethods(XposedHelpers.findClass("krn", classLoader), "g", new XC_MethodHook() { // from class: io.github.lochmint.gbzhvoice.GboardTweaks.13
+            XposedBridge.hookAllMethods(XposedHelpers.findClass(p.micKeyClass, classLoader), p.micKeySendMethod, new XC_MethodHook() {
                 protected void beforeHookedMethod(XC_MethodHook.MethodHookParam methodHookParam) {
                     try {
                         if (GboardTweaks.voice && methodHookParam.args != null
                                 && methodHookParam.args.length == 2 && methodHookParam.args[0] instanceof String) {
                             GboardTweaks.startBridge();
                             methodHookParam.setResult(null);
-                            GboardTweaks.log("麦克风键(krn.g) -> 搜狗语音");
+                            GboardTweaks.log("麦克风键(" + p.micKeyClass + "." + p.micKeySendMethod + ") -> 搜狗语音");
                         }
                     } catch (Throwable th) {
                         GboardTweaks.log("劫持麦克风键失败: " + th);
                     }
                 }
             });
-            log("hook krn.g ok");
+            log("hook " + p.micKeyClass + "." + p.micKeySendMethod + " ok");
         } catch (Throwable th) {
-            log("hook krn.g 失败: " + th);
+            log("hook " + p.micKeyClass + "." + p.micKeySendMethod + " 失败: " + th);
         }
     }
 
-    private void hookPrefRead(ClassLoader classLoader) {
+    private void hookPrefRead(ClassLoader classLoader, GboardProfile p) {
+        if (!GboardProfile.has(p.prefReadClass) || !GboardProfile.has(p.prefReadBoolMethod) || p.resScTc == 0) {
+            return;
+        }
+        final int resScTc = p.resScTc;
         try {
-            XposedBridge.hookAllMethods(XposedHelpers.findClass("cgm", classLoader), "x", new XC_MethodHook() { // from class: io.github.lochmint.gbzhvoice.GboardTweaks.14
+            XposedBridge.hookAllMethods(XposedHelpers.findClass(p.prefReadClass, classLoader), p.prefReadBoolMethod, new XC_MethodHook() {
                 protected void afterHookedMethod(XC_MethodHook.MethodHookParam methodHookParam) {
                     if (GboardTweaks.trad && methodHookParam.args != null && methodHookParam.args.length == 2) {
                         Object obj = methodHookParam.args[0];
-                        if ((obj instanceof Integer) && ((Integer) obj).intValue() == GboardTweaks.RES_SC_TC) {
+                        if ((obj instanceof Integer) && ((Integer) obj).intValue() == resScTc) {
                             methodHookParam.setResult(Boolean.TRUE);
                         }
                     }
                 }
             });
-            log("hook cgm.x ok");
+            log("hook " + p.prefReadClass + "." + p.prefReadBoolMethod + " ok");
         } catch (Throwable th) {
-            log("hook cgm.x 失败: " + th);
+            log("hook " + p.prefReadClass + "." + p.prefReadBoolMethod + " 失败: " + th);
         }
     }
 
-    private void hookVoiceEvent(ClassLoader classLoader) {
+    private static int extractEventKeyCode(Object event, GboardProfile p) {
+        Object res = XposedHelpers.callMethod(event, p.voiceEventKeyCodeMethod, new Object[0]);
+        if (GboardProfile.has(p.voiceEventKeyCodeField)) {
+            return res == null ? 0 : XposedHelpers.getIntField(res, p.voiceEventKeyCodeField);
+        }
+        return (res instanceof Integer) ? ((Integer) res).intValue() : 0;
+    }
+
+    private void hookVoiceEventTarget(ClassLoader classLoader, final String clsName, final String methodName,
+                                      final String label, final GboardProfile p) {
+        if (!GboardProfile.has(clsName) || !GboardProfile.has(methodName) || !GboardProfile.has(p.voiceEventKeyCodeMethod)) {
+            return;
+        }
         try {
-            XposedBridge.hookAllMethods(XposedHelpers.findClass("kud", classLoader), "m", new XC_MethodHook() { // from class: io.github.lochmint.gbzhvoice.GboardTweaks.15
+            XposedBridge.hookAllMethods(XposedHelpers.findClass(clsName, classLoader), methodName, new XC_MethodHook() {
                 protected void beforeHookedMethod(XC_MethodHook.MethodHookParam methodHookParam) {
                     try {
-                        if (methodHookParam.args == null || methodHookParam.args.length != 1) {
+                        if (methodHookParam.args == null || methodHookParam.args.length != 1 || methodHookParam.args[0] == null) {
                             return;
                         }
-                        int keyCode = (Integer) XposedHelpers.callMethod(methodHookParam.args[0], "a", new Object[0]);
+                        int keyCode = extractEventKeyCode(methodHookParam.args[0], p);
                         if (keyCode == -10042 && GboardTweaks.voice) {
                             GboardTweaks.startBridge();
                             methodHookParam.setResult(Boolean.TRUE);
-                            GboardTweaks.log("LAUNCH_VOICE_IME -> 搜狗语音");
+                            GboardTweaks.log("LAUNCH_VOICE_IME(" + label + ") -> 搜狗语音");
                         }
                     } catch (Throwable th) {
-                        GboardTweaks.log("语音事件 hook 异常: " + th);
+                        GboardTweaks.log("语音事件 hook 异常 (" + label + "): " + th);
                     }
                 }
             });
-            log("hook kud.m(VoiceImeExtension.consumeEvent) ok");
+            log("hook " + clsName + "." + methodName + "(" + label + ") ok");
         } catch (Throwable th) {
-            log("hook kud.m 失败: " + th);
+            log("hook " + clsName + "." + methodName + " 失败: " + th);
         }
     }
 
-    private void hookVoicePanel(ClassLoader classLoader) {
-        try {
-            XposedBridge.hookAllConstructors(XposedHelpers.findClass("koh", classLoader), new XC_MethodHook() { // from class: io.github.lochmint.gbzhvoice.GboardTweaks.28
-                protected void afterHookedMethod(XC_MethodHook.MethodHookParam methodHookParam) {
-                    try {
-                        if (methodHookParam.args == null || methodHookParam.args.length < 2 || methodHookParam.args[1] == null) {
-                            return;
-                        }
-                        Object unused = GboardTweaks.voiceController = methodHookParam.args[1];
-                        long unused2 = GboardTweaks.voicePanelAt = System.currentTimeMillis();
-                        GboardTweaks.log("抓到 Gboard 语音控制器 koa: " + methodHookParam.args[1].getClass().getName());
-                        if (!GboardTweaks.voice || GboardTweaks.voiceSession) {
-                            return;
-                        }
-                        GboardTweaks.log("面板已创建 → 自动开始搜狗语音");
-                        new Handler(Looper.getMainLooper()).post(new Runnable() { // from class: io.github.lochmint.gbzhvoice.GboardTweaks.28.1
-                            @Override // java.lang.Runnable
-                            public void run() {
-                                GboardTweaks.startBridge();
-                            }
-                        });
-                    } catch (Throwable th) {
-                        GboardTweaks.log("抓 koa 失败: " + th);
-                    }
-                }
-            });
-            log("hook koh.<init> ok");
-        } catch (Throwable th) {
-            log("hook koh 失败: " + th);
+    private void hookVoiceEvent(ClassLoader classLoader, GboardProfile p) {
+        hookVoiceEventTarget(classLoader, p.voiceEventClass, p.voiceEventConsumeMethod,
+                "VoiceImeExtension.consumeEvent", p);
+        if (GboardProfile.has(p.voiceInputHandlerClass) && GboardProfile.has(p.voiceInputHandlerMethod)
+                && !p.voiceInputHandlerClass.equals(p.voiceEventClass)) {
+            hookVoiceEventTarget(classLoader, p.voiceInputHandlerClass, p.voiceInputHandlerMethod,
+                    "VoiceInputManagerWrapper", p);
         }
-        try {
-            XposedBridge.hookAllMethods(XposedHelpers.findClass("koa", classLoader), "h", new XC_MethodHook() { // from class: io.github.lochmint.gbzhvoice.GboardTweaks.29
-                protected void beforeHookedMethod(XC_MethodHook.MethodHookParam methodHookParam) {
-                    if (GboardTweaks.ownFeed || !GboardTweaks.voiceSession) {
-                        return;
+    }
+
+    private void hookVoicePanel(ClassLoader classLoader, final GboardProfile p) {
+        if (GboardProfile.has(p.voicePanelClass) && p.voicePanelControllerArgIndex >= 0) {
+            final int ctrlArgIdx = p.voicePanelControllerArgIndex;
+            try {
+                XposedBridge.hookAllConstructors(XposedHelpers.findClass(p.voicePanelClass, classLoader), new XC_MethodHook() {
+                    protected void afterHookedMethod(XC_MethodHook.MethodHookParam methodHookParam) {
+                        try {
+                            if (methodHookParam.args == null || methodHookParam.args.length <= ctrlArgIdx
+                                    || methodHookParam.args[ctrlArgIdx] == null) {
+                                return;
+                            }
+                            GboardTweaks.voiceController = methodHookParam.args[ctrlArgIdx];
+                            GboardTweaks.voicePanelAt = System.currentTimeMillis();
+                            GboardTweaks.log("抓到 Gboard 语音控制器: " + methodHookParam.args[ctrlArgIdx].getClass().getName());
+                            if (!GboardTweaks.voice || GboardTweaks.voiceSession) {
+                                return;
+                            }
+                            GboardTweaks.log("面板已创建 → 自动开始搜狗语音");
+                            new Handler(Looper.getMainLooper()).post(new Runnable() {
+                                @Override
+                                public void run() {
+                                    GboardTweaks.startBridge();
+                                }
+                            });
+                        } catch (Throwable th) {
+                            GboardTweaks.log("抓语音控制器失败: " + th);
+                        }
                     }
-                    methodHookParam.setResult((Object) null);
-                }
-            });
-            log("hook koa.h ok");
-        } catch (Throwable th2) {
-            log("hook koa.h 失败: " + th2);
+                });
+                log("hook " + p.voicePanelClass + ".<init> ok");
+            } catch (Throwable th) {
+                log("hook " + p.voicePanelClass + " 失败: " + th);
+            }
+        }
+        if (GboardProfile.has(p.voiceControllerClass) && GboardProfile.has(p.voiceControllerFeedMethod)) {
+            try {
+                XposedBridge.hookAllMethods(XposedHelpers.findClass(p.voiceControllerClass, classLoader), p.voiceControllerFeedMethod, new XC_MethodHook() {
+                    protected void beforeHookedMethod(XC_MethodHook.MethodHookParam methodHookParam) {
+                        if (GboardTweaks.ownFeed || !GboardTweaks.voiceSession) {
+                            return;
+                        }
+                        methodHookParam.setResult((Object) null);
+                    }
+                });
+                log("hook " + p.voiceControllerClass + "." + p.voiceControllerFeedMethod + " ok");
+            } catch (Throwable th2) {
+                log("hook " + p.voiceControllerClass + "." + p.voiceControllerFeedMethod + " 失败: " + th2);
+            }
         }
     }
 
@@ -849,21 +939,26 @@ public final class GboardTweaks implements IXposedHookLoadPackage {
     private static void reinitDecoder() {
         final Object obj = decoderProc;
         final Object[] objArr = decoderArgs;
+        final GboardProfile p = activeProfile;
         if (obj == null || objArr == null) {
             log("reinitDecoder: 还没记录到初始化参数，下次弹键盘才生效");
-        } else {
-            new Handler(Looper.getMainLooper()).post(new Runnable() { // from class: io.github.lochmint.gbzhvoice.GboardTweaks.20
-                @Override // java.lang.Runnable
-                public void run() {
-                    try {
-                        XposedHelpers.callMethod(obj, "af", objArr);
-                        GboardTweaks.log("reinitDecoder: 已重建解码参数");
-                    } catch (Throwable th) {
-                        GboardTweaks.log("reinitDecoder 失败: " + th);
-                    }
-                }
-            });
+            return;
         }
+        if (p == null || !GboardProfile.has(p.decoderInitMethod)) {
+            log("reinitDecoder: 缺少解码器初始化符号，跳过");
+            return;
+        }
+        new Handler(Looper.getMainLooper()).post(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    XposedHelpers.callMethod(obj, p.decoderInitMethod, objArr);
+                    GboardTweaks.log("reinitDecoder: 已重建解码参数");
+                } catch (Throwable th) {
+                    GboardTweaks.log("reinitDecoder 失败: " + th);
+                }
+            }
+        });
     }
 
     private static boolean isVisible(View view) {
@@ -872,19 +967,21 @@ public final class GboardTweaks implements IXposedHookLoadPackage {
 
     private static boolean closeAccessPanel(View panel) {
         Object manager = accessPointsManager;
-        if (manager == null) {
+        GboardProfile p = activeProfile;
+        if (manager == null || p == null || !GboardProfile.has(p.apManagerControllerField)
+                || !GboardProfile.has(p.apControllerPanelField)
+                || !GboardProfile.has(p.apManagerClosePanelMethod)) {
             log("语音入口: 未找到 Gboard 菜单控制器");
             return false;
         }
         try {
-            Object controller = XposedHelpers.getObjectField(manager, "r");
-            if (XposedHelpers.getObjectField(controller, "v") != panel) {
+            Object controller = XposedHelpers.getObjectField(manager, p.apManagerControllerField);
+            if (XposedHelpers.getObjectField(controller, p.apControllerPanelField) != panel) {
                 log("语音入口: Gboard 菜单控制器与当前面板不匹配");
                 return false;
             }
 
-            // Gboard 18.8.4: CLOSE_MORE_ACCESS_POINTS 由 myn.x(true, true) 处理。
-            XposedHelpers.callMethod(manager, "x", true, true);
+            XposedHelpers.callMethod(manager, p.apManagerClosePanelMethod, true, true);
             log("语音入口: 已请求 Gboard 原生收起菜单");
             return true;
         } catch (Throwable t) {
@@ -893,7 +990,6 @@ public final class GboardTweaks implements IXposedHookLoadPackage {
         }
     }
 
-    /* JADX INFO: Access modifiers changed from: private */
     public static void restorePanelHost() {
         try {
             Object obj = panelToolbar;
@@ -1214,8 +1310,8 @@ public final class GboardTweaks implements IXposedHookLoadPackage {
     }
 
     public static void toast(final String str) {
-        new Handler(Looper.getMainLooper()).post(new Runnable() { // from class: io.github.lochmint.gbzhvoice.GboardTweaks.24
-            @Override // java.lang.Runnable
+        new Handler(Looper.getMainLooper()).post(new Runnable() {
+            @Override
             public void run() {
                 Context context = GboardTweaks.appCtx;
                 if (context != null) {
@@ -1235,8 +1331,8 @@ public final class GboardTweaks implements IXposedHookLoadPackage {
     }
 
     private static void updatePanel(final String str) {
-        new Handler(Looper.getMainLooper()).post(new Runnable() { // from class: io.github.lochmint.gbzhvoice.GboardTweaks.25
-            @Override // java.lang.Runnable
+        new Handler(Looper.getMainLooper()).post(new Runnable() {
+            @Override
             public void run() {
                 TextView textView = GboardTweaks.panelText;
                 if (textView != null) {
@@ -1246,23 +1342,77 @@ public final class GboardTweaks implements IXposedHookLoadPackage {
         });
     }
 
-    public void handleLoadPackage(XC_LoadPackage.LoadPackageParam loadPackageParam) {
-        if (GB.equals(loadPackageParam.packageName)) {
-            try {
-                log("loaded into " + loadPackageParam.packageName + " (" + loadPackageParam.processName + ")");
-                targetCl = loadPackageParam.classLoader;
-                hookPrefRead(loadPackageParam.classLoader);
-                hookDecoderFlag(loadPackageParam.classLoader);
-                hookDecoderInit(loadPackageParam.classLoader);
-                hookImeService(loadPackageParam.classLoader);
-                hookConnectionCapture(loadPackageParam.classLoader);
-                hookBarContext(loadPackageParam.classLoader);
-                hookAccessPoints(loadPackageParam.classLoader);
-                hookVoicePanel(loadPackageParam.classLoader);
-                hookMicKey(loadPackageParam.classLoader);
-            } catch (Throwable th) {
-                log("handleLoadPackage 异常: " + th);
+    private static File resolveCacheFile(ApplicationInfo appInfo) {
+        if (appInfo == null) {
+            return null;
+        }
+        String base = null;
+        if (Build.VERSION.SDK_INT >= 24 && GboardProfile.has(appInfo.deviceProtectedDataDir)) {
+            base = appInfo.deviceProtectedDataDir;
+        }
+        if (!GboardProfile.has(base) && GboardProfile.has(appInfo.dataDir)) {
+            base = appInfo.dataDir;
+        }
+        if (!GboardProfile.has(base)) {
+            return null;
+        }
+        return new File(new File(base, "cache"), PROFILE_CACHE_NAME);
+    }
+
+    private static GboardProfile resolveProfile(XC_LoadPackage.LoadPackageParam lpparam) {
+        ApplicationInfo ai = lpparam.appInfo;
+        if (ai == null || !GboardProfile.has(ai.sourceDir)) {
+            log("无法获取 Gboard APK 路径 (appInfo.sourceDir 为空)");
+            return null;
+        }
+        File apkFile = new File(ai.sourceDir);
+        File cacheFile = resolveCacheFile(ai);
+        try {
+            GboardProfile p = GboardResolver.resolve(apkFile, "", 0L, 0L, cacheFile);
+            log("profile 已解析: " + p.summary());
+            List<String> missing = p.missingFields();
+            if (!missing.isEmpty()) {
+                log("profile 缺失特征 (" + missing.size() + "): " + missing);
             }
+            return p;
+        } catch (Throwable t) {
+            log("解析 Gboard profile 失败: " + t);
+            return null;
+        }
+    }
+
+    public void handleLoadPackage(XC_LoadPackage.LoadPackageParam loadPackageParam) {
+        if (!GB.equals(loadPackageParam.packageName)) {
+            return;
+        }
+        try {
+            log("loaded into " + loadPackageParam.packageName + " (" + loadPackageParam.processName + ")");
+            targetCl = loadPackageParam.classLoader;
+
+            GboardProfile p = resolveProfile(loadPackageParam);
+            activeProfile = p;
+
+            hookBarContext(loadPackageParam.classLoader);
+            if (p == null) {
+                log("未获得有效 GboardProfile，已安全跳过全部内部 Hook");
+                return;
+            }
+
+            if (p.supportsTraditional()) {
+                hookPrefRead(loadPackageParam.classLoader, p);
+                hookDecoderFlag(loadPackageParam.classLoader, p);
+                hookDecoderInit(loadPackageParam.classLoader, p);
+            } else {
+                log("跳过繁简切换 Hook（当前版本特征不完整）");
+            }
+
+            hookImeService(loadPackageParam.classLoader, p);
+            hookConnectionCapture(loadPackageParam.classLoader, p);
+            hookAccessPoints(loadPackageParam.classLoader, p);
+            hookVoicePanel(loadPackageParam.classLoader, p);
+            hookMicKey(loadPackageParam.classLoader, p);
+        } catch (Throwable th) {
+            log("handleLoadPackage 异常: " + th);
         }
     }
 }
