@@ -1,0 +1,188 @@
+name: Release
+
+# push v* 标签：编译 → 正式签名 → 校验 → 创建/更新 GitHub Release
+# workflow_dispatch：编译 → 正式签名 → 校验 → 上传 Workflow Artifact（不发布 Release）
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Android SDK (platform 35 / build-tools 35.0.0)
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDK="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}"
+          if [ -z "$SDK" ]; then
+            echo "::error::Neither ANDROID_SDK_ROOT nor ANDROID_HOME is set on this runner."
+            exit 1
+          fi
+          if [ -f "$SDK/platforms/android-35/android.jar" ] && [ -x "$SDK/build-tools/35.0.0/aapt2" ]; then
+            echo "Android SDK components already present in $SDK"
+          else
+            SDKMANAGER="$SDK/cmdline-tools/latest/bin/sdkmanager"
+            if [ ! -x "$SDKMANAGER" ]; then
+              SDKMANAGER="$(command -v sdkmanager || true)"
+            fi
+            if [ -z "$SDKMANAGER" ]; then
+              echo "::error::sdkmanager not found; cannot install Android SDK components."
+              exit 1
+            fi
+            # `yes` 会因 SIGPIPE 非零退出，不能让它触发 pipefail
+            (yes || true) | "$SDKMANAGER" --sdk_root="$SDK" --licenses > /dev/null
+            "$SDKMANAGER" --sdk_root="$SDK" --install "platforms;android-35" "build-tools;35.0.0"
+          fi
+          test -f "$SDK/platforms/android-35/android.jar"
+          test -x "$SDK/build-tools/35.0.0/aapt2"
+          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
+
+      - name: Decode release keystore
+        shell: bash
+        env:
+          SIGNING_KEY_BASE64: ${{ secrets.SIGNING_KEY_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+        run: |
+          set -euo pipefail
+          KEYSTORE_FILE="$RUNNER_TEMP/release.jks"
+          missing=()
+          [ -n "${SIGNING_KEY_BASE64:-}" ] || missing+=(SIGNING_KEY_BASE64)
+          [ -n "${KEYSTORE_PASSWORD:-}" ]  || missing+=(KEYSTORE_PASSWORD)
+          [ -n "${KEY_ALIAS:-}" ]          || missing+=(KEY_ALIAS)
+          if [ "${#missing[@]}" -gt 0 ]; then
+            echo "::error::Missing required repository secrets: ${missing[*]}. Refusing to build without the release signing key (no debug-key fallback)."
+            exit 1
+          fi
+          umask 077
+          printf '%s' "$SIGNING_KEY_BASE64" | base64 --decode > "$KEYSTORE_FILE"
+          if [ ! -s "$KEYSTORE_FILE" ]; then
+            echo "::error::SIGNING_KEY_BASE64 decoded to an empty file."
+            exit 1
+          fi
+          # 校验密钥库密码与别名是否正确（不输出任何敏感信息）
+          if ! "$JAVA_HOME/bin/keytool" -list -keystore "$KEYSTORE_FILE" \
+              -storepass:env KEYSTORE_PASSWORD -alias "$KEY_ALIAS" > /dev/null 2>&1; then
+            echo "::error::Keystore could not be opened with KEYSTORE_PASSWORD, or alias KEY_ALIAS was not found."
+            exit 1
+          fi
+          echo "Release keystore decoded to \$RUNNER_TEMP/release.jks"
+
+      - name: Build and sign APK
+        shell: bash
+        env:
+          GBOARD_KEYSTORE: ${{ runner.temp }}/release.jks
+          GBOARD_KEYSTORE_PASS: ${{ secrets.KEYSTORE_PASSWORD }}
+          GBOARD_KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          GBOARD_KEY_PASS: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          python3 tools/build_module.py
+          test -f build/GboardTweaks.apk
+
+      - name: Verify APK signature
+        id: verify
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$("$ANDROID_SDK_ROOT/build-tools/35.0.0/apksigner" verify --verbose --print-certs build/GboardTweaks.apk)"
+          echo "$out"
+          # 兜底：绝不允许 debug 证书进入正式发布
+          if grep -Eiq 'CN=(Gboard_zhVoice Debug|Android Debug)' <<< "$out"; then
+            echo "::error::APK is signed with a debug certificate; aborting."
+            exit 1
+          fi
+          cert_sha256="$(grep -m1 -E 'Signer #1 certificate SHA-256 digest:' <<< "$out" | awk -F': ' '{print $2}')"
+          if [ -z "$cert_sha256" ]; then
+            echo "::error::Could not read signer certificate SHA-256 digest."
+            exit 1
+          fi
+          echo "cert_sha256=$cert_sha256" >> "$GITHUB_OUTPUT"
+
+      - name: Prepare APK and SHA-256
+        id: apk
+        shell: bash
+        env:
+          CERT_SHA256: ${{ steps.verify.outputs.cert_sha256 }}
+        run: |
+          set -euo pipefail
+          if [ "$GITHUB_EVENT_NAME" = "push" ] && [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            name="Gboard_zhVoice-${GITHUB_REF_NAME}.apk"
+          else
+            name="Gboard_zhVoice-verify.apk"
+          fi
+          mkdir -p build/dist
+          cp build/GboardTweaks.apk "build/dist/$name"
+          sha256="$(sha256sum "build/dist/$name" | awk '{print $1}')"
+          echo "$sha256  $name" > "build/dist/$name.sha256"
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+          echo "path=build/dist/$name" >> "$GITHUB_OUTPUT"
+          echo "sha256=$sha256" >> "$GITHUB_OUTPUT"
+          {
+            echo "### APK"
+            echo ""
+            echo "- File: \`$name\`"
+            echo "- SHA-256: \`$sha256\`"
+            echo "- Signer certificate SHA-256: \`$CERT_SHA256\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Publish GitHub Release
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          APK_PATH: ${{ steps.apk.outputs.path }}
+          APK_NAME: ${{ steps.apk.outputs.name }}
+          APK_SHA256: ${{ steps.apk.outputs.sha256 }}
+          CERT_SHA256: ${{ steps.verify.outputs.cert_sha256 }}
+        run: |
+          set -euo pipefail
+          tag="$GITHUB_REF_NAME"
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            echo "Release $tag exists; uploading assets with --clobber"
+            gh release upload "$tag" "$APK_PATH" "$APK_PATH.sha256" \
+              --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            notes="$(printf '**%s**\n\n- SHA-256: `%s`\n- Signer certificate SHA-256: `%s`\n' \
+              "$APK_NAME" "$APK_SHA256" "$CERT_SHA256")"
+            gh release create "$tag" "$APK_PATH" "$APK_PATH.sha256" \
+              --repo "$GITHUB_REPOSITORY" \
+              --verify-tag \
+              --title "$tag" \
+              --notes "$notes" \
+              --generate-notes
+          fi
+
+      - name: Upload workflow artifact
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.apk.outputs.name }}
+          path: |
+            ${{ steps.apk.outputs.path }}
+            ${{ steps.apk.outputs.path }}.sha256
+          retention-days: 7
+          if-no-files-found: error
+
+      - name: Remove release keystore
+        if: always()
+        shell: bash
+        run: rm -f "$RUNNER_TEMP/release.jks"
